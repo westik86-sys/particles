@@ -17,6 +17,7 @@ struct ParticleSettings: Codable, Equatable {
     var driftSpeed: Double = 1.0
     var touchForce: Double = 1.0
     var cloudRecoverySpeed: Double = 2.5
+    var frameRate: Double = 24
 
     private enum CodingKeys: String, CodingKey {
         case density
@@ -25,6 +26,7 @@ struct ParticleSettings: Codable, Equatable {
         case driftSpeed
         case touchForce
         case cloudRecoverySpeed
+        case frameRate
     }
 
     init() {}
@@ -37,6 +39,25 @@ struct ParticleSettings: Codable, Equatable {
         driftSpeed = try container.decodeIfPresent(Double.self, forKey: .driftSpeed) ?? 1.0
         touchForce = try container.decodeIfPresent(Double.self, forKey: .touchForce) ?? 1.0
         cloudRecoverySpeed = try container.decodeIfPresent(Double.self, forKey: .cloudRecoverySpeed) ?? 2.5
+        frameRate = try container.decodeIfPresent(Double.self, forKey: .frameRate) ?? 24
+    }
+
+    var preferredFramesPerSecond: Int {
+        switch Int(frameRate.rounded()) {
+        case 0:
+            return 0
+        case 30:
+            return 30
+        case 60:
+            return 60
+        default:
+            return 24
+        }
+    }
+
+    var simulationFrameRate: Float {
+        let fps = preferredFramesPerSecond
+        return Float(fps == 0 ? 60 : fps)
     }
 }
 
@@ -58,7 +79,7 @@ struct ParticleMetalView: UIViewRepresentable {
         view.framebufferOnly = true
         view.enableSetNeedsDisplay = false
         view.isPaused = isPaused
-        view.preferredFramesPerSecond = 24
+        view.preferredFramesPerSecond = settings.preferredFramesPerSecond
 
         guard let device else {
             return view
@@ -80,6 +101,7 @@ struct ParticleMetalView: UIViewRepresentable {
 
     func updateUIView(_ uiView: TouchMetalView, context: Context) {
         uiView.isPaused = isPaused
+        uiView.preferredFramesPerSecond = settings.preferredFramesPerSecond
         context.coordinator.renderer?.apply(settings: settings)
     }
 
@@ -236,7 +258,7 @@ final class ParticleRenderer: NSObject, MTKViewDelegate {
         }
 
         let now = CACurrentMediaTime()
-        let deltaTime = min(Float(now - lastFrameTime), 1 / 24)
+        let deltaTime = min(Float(now - lastFrameTime), 1 / settings.simulationFrameRate)
         lastFrameTime = now
         currentScale = Float(view.window?.screen.scale ?? view.contentScaleFactor)
         updateParticles(deltaTime: deltaTime, time: Float(now))

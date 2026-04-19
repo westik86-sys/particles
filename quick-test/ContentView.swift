@@ -104,6 +104,16 @@ private struct ParticleSettingsSheet: View {
                     )
                 }
 
+                Section("Performance") {
+                    Picker("Frame Rate", selection: $settings.frameRate) {
+                        Text("Auto").tag(0.0)
+                        Text("24").tag(24.0)
+                        Text("30").tag(30.0)
+                        Text("60").tag(60.0)
+                    }
+                    .pickerStyle(.segmented)
+                }
+
                 Section {
                     Button("Reset") {
                         settings = ParticleSettings()
