@@ -16,7 +16,7 @@ struct ParticleSettings: Codable, Equatable {
     var particleSize: Double = 1.0
     var driftSpeed: Double = 1.0
     var touchForce: Double = 1.0
-    var cloudRecoverySpeed: Double = 1.0
+    var cloudRecoverySpeed: Double = 2.5
 
     private enum CodingKeys: String, CodingKey {
         case density
@@ -36,12 +36,13 @@ struct ParticleSettings: Codable, Equatable {
         particleSize = try container.decodeIfPresent(Double.self, forKey: .particleSize) ?? 1.0
         driftSpeed = try container.decodeIfPresent(Double.self, forKey: .driftSpeed) ?? 1.0
         touchForce = try container.decodeIfPresent(Double.self, forKey: .touchForce) ?? 1.0
-        cloudRecoverySpeed = try container.decodeIfPresent(Double.self, forKey: .cloudRecoverySpeed) ?? 1.0
+        cloudRecoverySpeed = try container.decodeIfPresent(Double.self, forKey: .cloudRecoverySpeed) ?? 2.5
     }
 }
 
 struct ParticleMetalView: UIViewRepresentable {
     let settings: ParticleSettings
+    var isPaused: Bool = false
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -51,18 +52,23 @@ struct ParticleMetalView: UIViewRepresentable {
         let device = MTLCreateSystemDefaultDevice()
         let view = TouchMetalView(frame: .zero, device: device)
         view.backgroundColor = .black
+        view.isOpaque = true
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         view.colorPixelFormat = .bgra8Unorm
-        view.framebufferOnly = false
+        view.framebufferOnly = true
         view.enableSetNeedsDisplay = false
-        view.isPaused = false
-        view.preferredFramesPerSecond = 60
+        view.isPaused = isPaused
+        view.preferredFramesPerSecond = 24
 
         guard let device else {
             return view
         }
 
-        let renderer = ParticleRenderer(device: device, view: view)
+        guard let renderer = ParticleRenderer(device: device, view: view) else {
+            view.isHidden = true
+            return view
+        }
+
         renderer.apply(settings: settings, forceRebuild: true)
         context.coordinator.renderer = renderer
         view.delegate = renderer
@@ -73,6 +79,7 @@ struct ParticleMetalView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: TouchMetalView, context: Context) {
+        uiView.isPaused = isPaused
         context.coordinator.renderer?.apply(settings: settings)
     }
 
@@ -114,10 +121,18 @@ final class TouchMetalView: MTKView {
     }
 }
 
-private struct Particle {
+private struct ParticleState {
     var position: SIMD2<Float>
     var homePosition: SIMD2<Float>
     var velocity: SIMD2<Float>
+    var depth: Float
+    var size: Float
+    var opacity: Float
+    var seed: Float
+}
+
+private struct ParticleRenderData {
+    var position: SIMD2<Float>
     var depth: Float
     var size: Float
     var opacity: Float
@@ -135,7 +150,8 @@ final class ParticleRenderer: NSObject, MTKViewDelegate {
     private let commandQueue: MTLCommandQueue
     private let pipelineState: MTLRenderPipelineState
     private var settings = ParticleSettings()
-    private var particles: [Particle] = []
+    private var particles: [ParticleState] = []
+    private var renderParticles: [ParticleRenderData] = []
     private var particleBuffer: MTLBuffer?
     private var viewportSize: SIMD2<Float> = .zero
     private var lastFrameTime: CFTimeInterval = CACurrentMediaTime()
@@ -144,12 +160,21 @@ final class ParticleRenderer: NSObject, MTKViewDelegate {
     private var lastTouchPoint: SIMD2<Float>?
     private var currentScale: Float
 
-    init(device: MTLDevice, view: MTKView) {
+    init?(device: MTLDevice, view: MTKView) {
         self.device = device
-        self.commandQueue = device.makeCommandQueue()!
+        guard let commandQueue = device.makeCommandQueue() else {
+            return nil
+        }
+        self.commandQueue = commandQueue
         self.currentScale = Float(view.contentScaleFactor)
 
-        let library = try! device.makeLibrary(source: Self.shaderSource, options: nil)
+        let library: MTLLibrary
+        do {
+            library = try device.makeLibrary(source: Self.shaderSource, options: nil)
+        } catch {
+            return nil
+        }
+
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "particleVertex")
         descriptor.fragmentFunction = library.makeFunction(name: "particleFragment")
@@ -161,7 +186,11 @@ final class ParticleRenderer: NSObject, MTKViewDelegate {
         descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
         descriptor.colorAttachments[0].destinationRGBBlendFactor = .one
         descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
-        self.pipelineState = try! device.makeRenderPipelineState(descriptor: descriptor)
+        do {
+            self.pipelineState = try device.makeRenderPipelineState(descriptor: descriptor)
+        } catch {
+            return nil
+        }
 
         super.init()
         rebuildParticles(for: view.drawableSize)
@@ -212,11 +241,25 @@ final class ParticleRenderer: NSObject, MTKViewDelegate {
         currentScale = Float(view.window?.screen.scale ?? view.contentScaleFactor)
         updateParticles(deltaTime: deltaTime, time: Float(now))
 
-        let bufferLength = MemoryLayout<Particle>.stride * particles.count
+        renderParticles.removeAll(keepingCapacity: true)
+        renderParticles.reserveCapacity(particles.count)
+        for particle in particles {
+            renderParticles.append(
+                ParticleRenderData(
+                    position: particle.position,
+                    depth: particle.depth,
+                    size: particle.size,
+                    opacity: particle.opacity,
+                    seed: particle.seed
+                )
+            )
+        }
+
+        let bufferLength = MemoryLayout<ParticleRenderData>.stride * renderParticles.count
         if particleBuffer == nil || particleBuffer?.length != bufferLength {
             particleBuffer = device.makeBuffer(length: bufferLength, options: .storageModeShared)
         }
-        particles.withUnsafeBytes { bytes in
+        renderParticles.withUnsafeBytes { bytes in
             particleBuffer?.contents().copyMemory(from: bytes.baseAddress!, byteCount: bufferLength)
         }
 
@@ -243,23 +286,28 @@ final class ParticleRenderer: NSObject, MTKViewDelegate {
         particles = (0..<particleCount(for: settings)).map { index in
             makeParticle(index: index, viewportSize: viewportSize)
         }
+        renderParticles.removeAll(keepingCapacity: true)
+        renderParticles.reserveCapacity(particles.count)
         particleBuffer = nil
     }
 
-    private func makeParticle(index: Int, viewportSize: SIMD2<Float>) -> Particle {
+    private func makeParticle(index: Int, viewportSize: SIMD2<Float>) -> ParticleState {
         let seed = Float(index) * 19.733 + 7.91
         let depth = random(seed + 3.1)
         let frontness = pow(depth, 1.4)
-        let position = SIMD2<Float>(
-            random(seed + 1.3) * viewportSize.x,
-            random(seed + 2.7) * viewportSize.y
-        )
         let size = mix(0.34, 1.18, frontness) * currentScale * Float(settings.particleSize)
+        let margin = particleVisualRadius(size: size, depth: depth)
+        let availableWidth = max(viewportSize.x - margin * 2, 1)
+        let availableHeight = max(viewportSize.y - margin * 2, 1)
+        let position = SIMD2<Float>(
+            margin + random(seed + 1.3) * availableWidth,
+            margin + random(seed + 2.7) * availableHeight
+        )
         let opacity = mix(0.12, 0.46, frontness) * Float(settings.brightness)
         let speed = mix(1.8, 16, frontness) * Float(settings.driftSpeed)
         let angle = random(seed + 9.4) * .pi * 2
 
-        return Particle(
+        return ParticleState(
             position: position,
             homePosition: position,
             velocity: SIMD2<Float>(cos(angle), sin(angle)) * speed,
@@ -287,27 +335,31 @@ final class ParticleRenderer: NSObject, MTKViewDelegate {
 
             if let activeTouch, touchFade > 0.01 {
                 let offset = particle.position - activeTouch
-                let distance = max(simd_length(offset), 1)
-                let direction = offset / distance
                 let radius: Float = 210 * currentScale
-                let influence = max(0, 1 - distance / radius)
-                let impulse = pow(influence, 2) * (360 + particle.depth * 650) * touchFade * Float(settings.touchForce)
-                let swirl = SIMD2<Float>(-direction.y, direction.x) * impulse * 0.33
-                particle.velocity += (direction * impulse + swirl) * deltaTime
+                let radiusSquared = radius * radius
+                let distanceSquared = simd_length_squared(offset)
+                if distanceSquared < radiusSquared {
+                    let distance = sqrt(distanceSquared)
+                    let direction = offset / max(distance, 1)
+                    let influence = max(0, 1 - distance / radius)
+                    let impulse = pow(influence, 2) * (360 + particle.depth * 650) * touchFade * Float(settings.touchForce)
+                    let swirl = SIMD2<Float>(-direction.y, direction.x) * impulse * 0.33
+                    particle.velocity += (direction * impulse + swirl) * deltaTime
+                }
             }
 
             let recoveryVector = particle.homePosition - particle.position
-            let recoveryDistance = simd_length(recoveryVector)
-            if recoveryDistance > 0.001 {
-                let recoveryDirection = recoveryVector / recoveryDistance
-                let recoveryStrength = min(recoveryDistance / (220 * currentScale), 1)
-                let spring = recoveryDirection * recoveryStrength * (120 + particle.depth * 180) * Float(settings.cloudRecoverySpeed)
-                particle.velocity += spring * deltaTime
-                particle.velocity *= 1 - min(0.045 * Float(settings.cloudRecoverySpeed) * deltaTime, 0.03)
+            let recoveryDistanceSquared = simd_length_squared(recoveryVector)
+            if recoveryDistanceSquared > 0.25 {
+                let recoveryRange = 180 * currentScale
+                let normalizedDistance = min(recoveryDistanceSquared / (recoveryRange * recoveryRange), 1)
+                let springStrength = (0.012 + particle.depth * 0.006) * Float(settings.cloudRecoverySpeed)
+                particle.velocity += recoveryVector * normalizedDistance * springStrength * deltaTime
+                particle.velocity *= 1 - min(0.16 * Float(settings.cloudRecoverySpeed) * deltaTime, 0.08)
             }
 
             particle.position += particle.velocity * deltaTime
-            wrap(&particle.position, margin: 28 * currentScale)
+            bounceInsideViewport(&particle)
             particles[index] = particle
         }
 
@@ -316,15 +368,49 @@ final class ParticleRenderer: NSObject, MTKViewDelegate {
         }
     }
 
-    private func wrap(_ position: inout SIMD2<Float>, margin: Float) {
-        if position.x < -margin { position.x = viewportSize.x + margin }
-        if position.x > viewportSize.x + margin { position.x = -margin }
-        if position.y < -margin { position.y = viewportSize.y + margin }
-        if position.y > viewportSize.y + margin { position.y = -margin }
+    private func bounceInsideViewport(_ particle: inout ParticleState) {
+        let margin = particleVisualRadius(size: particle.size, depth: particle.depth)
+        let minX = min(margin, viewportSize.x * 0.5)
+        let maxX = max(viewportSize.x - margin, minX)
+        let minY = min(margin, viewportSize.y * 0.5)
+        let maxY = max(viewportSize.y - margin, minY)
+        let restitution: Float = 0.64
+
+        if particle.position.x < minX {
+            particle.position.x = minX
+            particle.velocity.x = abs(particle.velocity.x) * restitution
+            particle.velocity.y *= 0.92
+        } else if particle.position.x > maxX {
+            particle.position.x = maxX
+            particle.velocity.x = -abs(particle.velocity.x) * restitution
+            particle.velocity.y *= 0.92
+        }
+
+        if particle.position.y < minY {
+            particle.position.y = minY
+            particle.velocity.y = abs(particle.velocity.y) * restitution
+            particle.velocity.x *= 0.92
+        } else if particle.position.y > maxY {
+            particle.position.y = maxY
+            particle.velocity.y = -abs(particle.velocity.y) * restitution
+            particle.velocity.x *= 0.92
+        }
+    }
+
+    private func particleVisualRadius(size: Float, depth: Float) -> Float {
+        size * mix(3.15, 2.15, min(max(depth, 0), 1)) + currentScale
     }
 
     private func particleCount(for settings: ParticleSettings) -> Int {
-        max(200, Int(settings.density.rounded()))
+        let requested = max(200, Int(settings.density.rounded()))
+
+        #if targetEnvironment(simulator)
+        let normalizedDensity = (Double(requested) - 1_500) / (9_000 - 1_500)
+        let clampedDensity = min(max(normalizedDensity, 0), 1)
+        return Int((700 + clampedDensity * 3_300).rounded())
+        #else
+        return requested
+        #endif
     }
 
     private func random(_ value: Float) -> Float {
@@ -343,9 +429,8 @@ final class ParticleRenderer: NSObject, MTKViewDelegate {
     #include <metal_stdlib>
     using namespace metal;
 
-    struct Particle {
+    struct ParticleRenderData {
         float2 position;
-        float2 velocity;
         float depth;
         float size;
         float opacity;
@@ -369,7 +454,7 @@ final class ParticleRenderer: NSObject, MTKViewDelegate {
     vertex VertexOut particleVertex(
         uint vertexID [[vertex_id]],
         uint instanceID [[instance_id]],
-        const device Particle *particles [[buffer(0)]],
+        const device ParticleRenderData *particles [[buffer(0)]],
         constant ParticleUniforms &uniforms [[buffer(1)]]
     ) {
         constexpr float2 corners[6] = {
@@ -381,7 +466,7 @@ final class ParticleRenderer: NSObject, MTKViewDelegate {
             float2(-1.0,  1.0)
         };
 
-        Particle particle = particles[instanceID];
+        ParticleRenderData particle = particles[instanceID];
         float depth = clamp(particle.depth, 0.0, 1.0);
         float spriteSpread = mix(3.15, 2.15, depth);
         float radius = particle.size * spriteSpread;

@@ -14,8 +14,10 @@ struct ContentView: View {
 
     var body: some View {
         ZStack(alignment: .bottom) {
+            Color.black
+                .ignoresSafeArea()
+
             ParticleMetalView(settings: settings)
-                .background(Color.black)
                 .ignoresSafeArea()
 
             Button {
@@ -38,7 +40,7 @@ struct ContentView: View {
                 .preferredColorScheme(.dark)
         }
         .onChange(of: settings) { _, newValue in
-            ParticleSettingsStore.save(newValue)
+            ParticleSettingsStore.scheduleSave(newValue)
         }
     }
 }
@@ -80,7 +82,7 @@ private struct ParticleSettingsSheet: View {
                     slider(
                         title: "Drift Speed",
                         value: $settings.driftSpeed,
-                        range: 0.2...2.4,
+                        range: 0.2...10.0,
                         step: 0.05,
                         format: "%.2f"
                     )
@@ -96,8 +98,8 @@ private struct ParticleSettingsSheet: View {
                     slider(
                         title: "Cloud Recovery",
                         value: $settings.cloudRecoverySpeed,
-                        range: 0.2...3.0,
-                        step: 0.05,
+                        range: 0.5...50.0,
+                        step: 0.1,
                         format: "%.2f"
                     )
                 }
@@ -105,7 +107,7 @@ private struct ParticleSettingsSheet: View {
                 Section {
                     Button("Reset") {
                         settings = ParticleSettings()
-                        ParticleSettingsStore.save(settings)
+                        ParticleSettingsStore.scheduleSave(settings)
                     }
                 }
             }
@@ -117,6 +119,9 @@ private struct ParticleSettingsSheet: View {
                         dismiss()
                     }
                 }
+            }
+            .onDisappear {
+                ParticleSettingsStore.save(settings)
             }
         }
     }
@@ -145,6 +150,7 @@ private struct ParticleSettingsSheet: View {
 private enum ParticleSettingsStore {
     private static let service = "quick-test.particle-settings"
     private static let account = "current"
+    private static var pendingSave: DispatchWorkItem?
 
     static func load() -> ParticleSettings {
         guard let data = readData(),
@@ -167,6 +173,16 @@ private enum ParticleSettingsStore {
         addQuery[kSecValueData as String] = data
         addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
         SecItemAdd(addQuery as CFDictionary, nil)
+    }
+
+    static func scheduleSave(_ settings: ParticleSettings) {
+        pendingSave?.cancel()
+
+        let workItem = DispatchWorkItem {
+            save(settings)
+        }
+        pendingSave = workItem
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25, execute: workItem)
     }
 
     private static func readData() -> Data? {
